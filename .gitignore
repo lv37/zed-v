@@ -4,3 +4,6 @@ grammars
 target
 Cargo.lock
 test.v
+/scratch
+/build
+/bin
