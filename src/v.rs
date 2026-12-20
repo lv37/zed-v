@@ -1,175 +1,137 @@
 use std::fs;
-use zed::{CodeLabel, CodeLabelSpan, LanguageServerId};
-use zed_extension_api::{self as zed, CodeLabelSpanLiteral, Result};
+use zed_extension_api::{self as zed, CodeLabel, CodeLabelSpan, LanguageServerId, Result};
 
+#[derive(Default)]
 struct VExtension {
-	current_version: String,
-	cached_binary_path: Option<String>
+    current_version: String,
+    cached_binary_path: Option<String>,
 }
 
-fn try_local_install<T>(err: T, worktree: &zed::Worktree) -> Result<String, T> {
-	if let Some(path) = worktree.which("vls") {
-		return Ok(path);
-	}
-	return Err(err);
+fn is_file(path: &str) -> bool {
+    fs::metadata(path).is_ok_and(|s| s.is_file())
 }
 
-fn language_server_binary_path_no_fallback(
-	selff: &mut VExtension,
-	language_server_id: &LanguageServerId,
-	worktree: &zed::Worktree,
-) -> Result<String> {
-	if let Some(cache) = selff.cached_binary_path.clone() {
-		if let Some(local) = worktree.which("vls") {
-			if local != cache && fs::metadata(&cache).map_or(false, |stat| stat.is_file()) {
-				return Ok(cache);
-			}
-		} else {
-			return Ok(cache);
-		}
-	}
-
-	let (platform, arch) = zed::current_platform();
-	zed::set_language_server_installation_status(
-		&language_server_id,
-		&zed::LanguageServerInstallationStatus::CheckingForUpdate,
-	);
-
-	let asset_name = format!(
-		"vls-{os}-{arch}{extension}",
-		arch = match arch {
-			zed::Architecture::Aarch64 => "arm64",
-			zed::Architecture::X86 => "x86",
-			zed::Architecture::X8664 => "x86_64",
-		},
-		os = match platform {
-			zed::Os::Mac => "darwin",
-			zed::Os::Linux => "linux",
-			zed::Os::Windows => "windows",
-		},
-		extension = match platform {
-			zed::Os::Windows => ".exe",
-			_ => ""
-		},
-	);
-	
-	let release = zed::latest_github_release(
-		"lv37/vls",
-		zed::GithubReleaseOptions {
-			require_assets: true,
-			pre_release: false,
-		},
-	)?;
-	
-	let asset = release
-		.assets
-		.iter()
-		.find(|asset| asset.name == asset_name)
-		.ok_or_else(|| format!("no asset found matching {:?}", asset_name))?;
-
-
-	if selff.current_version != asset.download_url || !fs::metadata(&asset_name).map_or(false, |stat| stat.is_file()) {
-		zed::set_language_server_installation_status(
-			&language_server_id,
-			&zed::LanguageServerInstallationStatus::Downloading,
-		);
-
-		zed::download_file(
-			&asset.download_url,
-			&asset_name,
-			zed::DownloadedFileType::Uncompressed,
-		)
-		.map_err(|e| format!("failed to download file: {e}"))?;
-
-		zed::make_file_executable(&asset_name)?;
-
-		let entries =
-			fs::read_dir(".").map_err(|e| format!("failed to list working directory {e}"))?;
-		for entry in entries {
-			let entry = entry.map_err(|e| format!("failed to load directory entry {e}"))?;
-			if entry.file_name().to_str() != Some(&asset_name) {
-				fs::remove_dir_all(&entry.path()).ok();
-			}
-		}
-	}
-	selff.cached_binary_path = Some(asset_name.clone());
-	selff.current_version = release.version;
-	Ok(asset_name)
+fn asset_name() -> String {
+    let (os, arch) = zed::current_platform();
+    let (os, ext) = match os {
+        zed::Os::Mac => ("darwin", ""),
+        zed::Os::Linux => ("linux", ""),
+        zed::Os::Windows => ("windows", ".exe"),
+    };
+    let arch = match arch {
+        zed::Architecture::Aarch64 => "arm64",
+        zed::Architecture::X86 => "x86",
+        zed::Architecture::X8664 => "x86_64",
+    };
+    format!("vls-{os}-{arch}{ext}")
 }
 
 impl VExtension {
-	fn language_server_binary_path(
-		&mut self,
-		language_server_id: &LanguageServerId,
-		worktree: &zed::Worktree,
-	) -> Result<String> {
-		return language_server_binary_path_no_fallback(self, language_server_id, worktree)
-			.or_else(|a| try_local_install(a, worktree));
-	}
+    fn download_latest(&mut self, id: &LanguageServerId, asset_name: &str) -> Result<()> {
+        use zed::LanguageServerInstallationStatus as Status;
+        zed::set_language_server_installation_status(id, &Status::CheckingForUpdate);
+
+        let release = zed::latest_github_release(
+            "lv37/vls",
+            zed::GithubReleaseOptions {
+                require_assets: true,
+                pre_release: false,
+            },
+        )?;
+        let asset = release
+            .assets
+            .iter()
+            .find(|a| a.name == asset_name)
+            .ok_or_else(|| format!("no asset found matching {asset_name:?}"))?;
+
+        if self.current_version != asset.download_url || !is_file(asset_name) {
+            zed::set_language_server_installation_status(id, &Status::Downloading);
+            let tmp = format!("{asset_name}.tmp");
+            if let Err(e) = zed::download_file(
+                &asset.download_url,
+                &tmp,
+                zed::DownloadedFileType::Uncompressed,
+            )
+            .map_err(|e| format!("failed to download file: {e}"))
+            .and_then(|()| zed::make_file_executable(&tmp))
+            .and_then(|()| fs::rename(&tmp, asset_name).map_err(|e| e.to_string()))
+            {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
+
+            if let Ok(entries) = fs::read_dir(".") {
+                for e in entries
+                    .flatten()
+                    .filter(|e| e.file_name().to_str() != Some(asset_name))
+                {
+                    let p = e.path();
+                    let _ = if p.is_dir() {
+                        fs::remove_dir_all(p)
+                    } else {
+                        fs::remove_file(p)
+                    };
+                }
+            }
+        }
+
+        self.current_version.clone_from(&asset.download_url);
+        Ok(())
+    }
+
+    fn binary_path(&mut self, id: &LanguageServerId, worktree: &zed::Worktree) -> Result<String> {
+        if let Some(p) = self.cached_binary_path.as_ref().filter(|p| is_file(p)) {
+            return Ok(p.clone());
+        }
+        let asset = asset_name();
+        if let Err(err) = self.download_latest(id, &asset) {
+            if !is_file(&asset) {
+                return worktree.which("vls").ok_or(err);
+            }
+        }
+        self.cached_binary_path = Some(asset.clone());
+        Ok(asset)
+    }
 }
 
 impl zed::Extension for VExtension {
-	fn new() -> Self {
-		Self {
-			cached_binary_path: None,
-			current_version: "".to_string()
-		}
-	}
+    fn new() -> Self {
+        Self::default()
+    }
 
-	fn language_server_command(
-		&mut self,
-		language_server_id: &LanguageServerId,
-		worktree: &zed::Worktree,
-	) -> Result<zed::Command> {
-		Ok(zed::Command {
-			command: self.language_server_binary_path(language_server_id, worktree)?,
-			args: vec![],
-			env: Default::default(),
-		})
-	}
+    fn language_server_command(
+        &mut self,
+        id: &LanguageServerId,
+        worktree: &zed::Worktree,
+    ) -> Result<zed::Command> {
+        Ok(zed::Command {
+            command: self.binary_path(id, worktree)?,
+            args: vec![],
+            env: vec![],
+        })
+    }
 
-	fn label_for_completion(
-		&self,
-		_language_server_id: &LanguageServerId,
-		completion: zed::lsp::Completion,
-	) -> Option<zed::CodeLabel> {
-		let (highlight_name, label) = match completion.kind {
-		    Some(zed::lsp::CompletionKind::Struct) => ("type", completion.label),
-			Some(zed::lsp::CompletionKind::Interface) => ("type", completion.label),
-			Some(zed::lsp::CompletionKind::Function) => ("function", completion.label),
-			Some(zed::lsp::CompletionKind::Method) => ("function", completion.label),
-			_ => ("identifier", completion.label),
-		};
-
-		Some(
-    		CodeLabel {
-    			spans: vec![
-    			    Some(
-    					CodeLabelSpan::Literal(
-       					CodeLabelSpanLiteral {
-       					    text: label.clone(),
-      						highlight_name: Some(String::from(highlight_name))
-       					}
-      		        )
-    				),
-    				completion.detail.map(|detail| CodeLabelSpan::Literal(
-    					CodeLabelSpanLiteral {
-    					    text: format!(" {}", detail),
-    						highlight_name: Some(String::from("type"))
-    					}
-    				))
-    			].into_iter().flatten().collect(),
-    			filter_range: (0..label.len()).into(),
-    			code: label,	
-    		}
-		)
-	}
-}
-
-fn after_first(in_string: &str, delim: char) -> Option<String> {
-	let mut splitter = in_string.splitn(2, delim);
-	splitter.next()?;
-	Some(splitter.next()?.to_string())
+    fn label_for_completion(
+        &self,
+        _: &LanguageServerId,
+        c: zed::lsp::Completion,
+    ) -> Option<CodeLabel> {
+        use zed::lsp::CompletionKind as K;
+        let hl = match c.kind {
+            Some(K::Struct | K::Interface) => "type",
+            Some(K::Function | K::Method) => "function",
+            _ => "identifier",
+        };
+        let mut spans = vec![CodeLabelSpan::literal(c.label.clone(), Some(hl.into()))];
+        if let Some(d) = c.detail.filter(|d| !d.is_empty()) {
+            spans.push(CodeLabelSpan::literal(format!(" {d}"), Some("type".into())));
+        }
+        Some(CodeLabel {
+            spans,
+            filter_range: (0..c.label.len()).into(),
+            code: c.label,
+        })
+    }
 }
 
 zed::register_extension!(VExtension);
